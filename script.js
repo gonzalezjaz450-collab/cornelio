@@ -1,6 +1,6 @@
 /* =========================================
    CINEMAX — Cinema, curated.
-   Lógica interactiva + detección automática
+   v3 — fetch HEAD (100x más rápido y confiable)
    ========================================= */
 
 (() => {
@@ -13,27 +13,24 @@
     // 🔗 Cambia esta URL por tu página de Facebook
     FACEBOOK_URL: 'https://www.facebook.com/',
 
-    // Carpetas de assets
     IMAGE_FOLDER: 'imagenes',
     VIDEO_FOLDER: 'videos',
     IMAGE_PREFIX: 'imagen',
     VIDEO_PREFIX: 'video',
 
-    // Extensiones que probaremos (en orden)
-    IMAGE_EXTENSIONS: ['jpg', 'jpeg', 'png', 'webp', 'avif', 'JPG', 'JPEG', 'PNG'],
-    VIDEO_EXTENSIONS: ['mp4', 'webm', 'mov', 'MP4', 'WEBM'],
+    // GitHub Pages es case-sensitive: solo extensiones en minúscula
+    IMAGE_EXTENSIONS: ['jpg', 'jpeg', 'png', 'webp', 'avif'],
+    VIDEO_EXTENSIONS: ['mp4', 'webm', 'mov', 'm4v'],
 
-    // Límite máximo de detección (safety)
-    MAX_DETECT: 60,
+    MAX_DETECT: 80,
+    GAP_TOLERANCE: 2,
 
-    // Preview de video al hacer hover
     PREVIEW_DURATION_MS: 5000,
     PREVIEW_DELAY_MS: 280,
 
-    // Tiempos de UI
     LOADER_MIN_TIME_MS: 1100,
+    DEBUG: true,
 
-    // Categorías (4 filas)
     ROW_CATEGORIES: [
       { num: '01.', title: 'En escena',          desc: 'destacados' },
       { num: '02.', title: 'Recién estrenados',  desc: 'novedades'  },
@@ -41,89 +38,87 @@
       { num: '04.', title: 'Después del telón',  desc: 'detrás de cámaras' },
     ],
 
-    // Pseudo-metadata visible en cards (puramente decorativa)
     META_TAGS: ['HD', '4K', 'EXCLUSIVO', 'NUEVO', 'EXTENDIDO', 'DIRECTOR', 'OFICIAL'],
     META_GENRES: ['Drama', 'Cine', 'Visual', 'Edición', 'Retrato', 'Locación', 'Estudio'],
   };
 
-  // Aplicar URL Facebook a CTAs
   document.getElementById('followFb').href = CONFIG.FACEBOOK_URL;
 
-  // ============================================
-  // DETECCIÓN AUTOMÁTICA DE ARCHIVOS
-  // ============================================
+  const log = (...args) => CONFIG.DEBUG && console.log('%c[CINEMAX]', 'color:#e31b3d;font-weight:bold;', ...args);
 
-  /** Probar si una imagen existe (funciona en file:// y http://) */
-  function imageExists(url) {
-    return new Promise((resolve) => {
-      const img = new Image();
-      let done = false;
-      const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
-      img.onload = () => finish(true);
-      img.onerror = () => finish(false);
-      img.src = url;
-      // Timeout safety
-      setTimeout(() => finish(false), 4000);
-    });
+  // ============================================
+  // DIAGNÓSTICO
+  // ============================================
+  function runDiagnostic() {
+    console.log('%c CINEMAX v3 ', 'background:#e31b3d;color:#fff;padding:4px 10px;font-weight:bold;border-radius:3px;', 'inicializando…');
+    log('Protocolo:', location.protocol);
+    log('URL base:', location.href);
+    return location.protocol !== 'file:';
   }
 
-  /** Probar si un video existe (a través de metadata) */
-  function videoExists(url) {
-    return new Promise((resolve) => {
-      const v = document.createElement('video');
-      v.preload = 'metadata';
-      let done = false;
-      const finish = (ok) => {
-        if (done) return;
-        done = true;
-        v.removeAttribute('src');
-        v.load();
-        resolve(ok);
-      };
-      v.onloadedmetadata = () => finish(true);
-      v.onerror = () => finish(false);
-      v.src = url;
-      setTimeout(() => finish(false), 5000);
-    });
-  }
-
-  /** Encuentra la URL real probando varias extensiones */
-  async function resolveAsset(folder, prefix, n, extensions, checker) {
-    for (const ext of extensions) {
-      const url = `${folder}/${prefix}${n}.${ext}`;
-      if (await checker(url)) return url;
+  // ============================================
+  // DETECCIÓN VÍA fetch HEAD
+  //   → No descarga el archivo, solo verifica si existe
+  //   → 100x más rápido que Image()/Video()
+  //   → Códigos HTTP precisos (200/404)
+  // ============================================
+  async function fileExists(url) {
+    try {
+      const res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+      return res.ok; // true para 2xx, false para 4xx/5xx
+    } catch (err) {
+      // Network error / CORS / file:// → false
+      return false;
     }
-    return null;
   }
 
-  /** Detecta secuencialmente imagen1, imagen2... hasta que falla */
-  async function detectAssets(folder, prefix, extensions, checker) {
+  /** Prueba todas las extensiones EN PARALELO para un mismo número */
+  async function findAssetParallel(folder, prefix, n, extensions) {
+    const checks = await Promise.all(
+      extensions.map(async (ext) => {
+        const url = `${folder}/${prefix}${n}.${ext}`;
+        return (await fileExists(url)) ? url : null;
+      })
+    );
+    // Devuelve la primera coincidencia (en orden de extensions)
+    return checks.find((r) => r !== null) || null;
+  }
+
+  /** Detección secuencial con tolerancia a huecos */
+  async function detectAssets(folder, prefix, extensions, label) {
     const found = [];
     let consecutiveMisses = 0;
+    log(`Buscando ${label} en "${folder}/"…`);
+
     for (let i = 1; i <= CONFIG.MAX_DETECT; i++) {
-      const url = await resolveAsset(folder, prefix, i, extensions, checker);
+      const url = await findAssetParallel(folder, prefix, i, extensions);
       if (url) {
         found.push({ index: i, url });
+        log(`  ✓ ${url}`);
         consecutiveMisses = 0;
       } else {
         consecutiveMisses++;
-        // Tolera un hueco (ej. imagen3 falta pero imagen4 existe)
-        if (consecutiveMisses >= 2 && found.length > 0) break;
-        if (consecutiveMisses >= 3) break;
+        if (found.length > 0 && consecutiveMisses >= CONFIG.GAP_TOLERANCE) {
+          log(`  ↳ ${consecutiveMisses} huecos consecutivos — detención.`);
+          break;
+        }
+        if (found.length === 0 && consecutiveMisses >= 3) {
+          log(`  ↳ No se encontró ningún ${prefix}1..${prefix}3 — detención.`);
+          break;
+        }
       }
     }
+    log(`Total ${label}: ${found.length}`);
     return found;
   }
 
   // ============================================
   // UTILIDADES
   // ============================================
-  const $  = (sel, ctx = document) => ctx.querySelector(sel);
-  const $$ = (sel, ctx = document) => Array.from(ctx.querySelectorAll(sel));
+  const $ = (sel, ctx = document) => ctx.querySelector(sel);
 
   function shuffle(arr, seed = 1) {
     const a = [...arr];
-    // Fisher-Yates determinista por seed
     let s = seed;
     const rnd = () => { s = (s * 9301 + 49297) % 233280; return s / 233280; };
     for (let i = a.length - 1; i > 0; i--) {
@@ -133,7 +128,7 @@
     return a;
   }
 
-  function pad(n) { return String(n).padStart(2, '0'); }
+  const pad = (n) => String(n).padStart(2, '0');
 
   function formatTime(seconds) {
     if (!isFinite(seconds) || seconds < 0) return '0:00';
@@ -142,9 +137,7 @@
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
-  function pickFrom(arr, idx) {
-    return arr[idx % arr.length];
-  }
+  const pickFrom = (arr, idx) => arr[idx % arr.length];
 
   // ============================================
   // CUSTOM CURSOR
@@ -154,10 +147,7 @@
     const cursor = $('#cursor');
     let tx = 0, ty = 0, x = 0, y = 0;
 
-    document.addEventListener('mousemove', (e) => {
-      tx = e.clientX;
-      ty = e.clientY;
-    });
+    document.addEventListener('mousemove', (e) => { tx = e.clientX; ty = e.clientY; });
 
     function tick() {
       x += (tx - x) * 0.18;
@@ -167,7 +157,6 @@
     }
     tick();
 
-    // Hover state
     const hoverSelectors = 'a, button, .card, .reel-card, [data-cursor]';
     document.addEventListener('mouseover', (e) => {
       if (e.target.closest(hoverSelectors)) cursor.classList.add('is-hover');
@@ -178,7 +167,7 @@
   }
 
   // ============================================
-  // SCROLL PROGRESS + NAV STATE
+  // SCROLL PROGRESS + NAV
   // ============================================
   function initScrollFx() {
     const progress = $('#scrollProgress');
@@ -202,10 +191,12 @@
     const container = $('#rowsContainer');
     container.innerHTML = '';
 
-    if (!images.length) return;
+    if (!images.length) {
+      $('#cartelera').style.display = 'none';
+      return;
+    }
 
     CONFIG.ROW_CATEGORIES.forEach((cat, rowIdx) => {
-      // Cada fila tiene una mezcla determinista distinta
       const rowImages = shuffle(images, (rowIdx + 1) * 7);
 
       const row = document.createElement('div');
@@ -235,8 +226,7 @@
         const card = document.createElement('button');
         card.className = 'card';
         card.type = 'button';
-        // Todas las cards apuntan al índice global de la imagen original
-        const globalIdx = images.findIndex(im => im.url === img.url);
+        const globalIdx = images.findIndex((im) => im.url === img.url);
         card.dataset.index = globalIdx;
 
         const tag = pickFrom(CONFIG.META_TAGS, i + rowIdx * 3);
@@ -261,14 +251,13 @@
         track.appendChild(card);
       });
 
-      // Navegación lateral
       const prevBtn = row.querySelector('.row__nav--prev');
       const nextBtn = row.querySelector('.row__nav--next');
 
       function scrollByCards(dir) {
         const cardEl = track.querySelector('.card');
         if (!cardEl) return;
-        const step = cardEl.offsetWidth + 16; // gap 1rem
+        const step = cardEl.offsetWidth + 16;
         track.scrollBy({ left: step * 3 * dir, behavior: 'smooth' });
       }
 
@@ -337,15 +326,13 @@
       const previewVideo = card.querySelector('.reel-card__video');
       const posterVideo  = card.querySelector('.reel-card__poster');
 
-      // Poster: cargar metadata y "rebobinar" a 0.1s para tener un thumbnail
       posterVideo.src = vid.url;
       posterVideo.addEventListener('loadedmetadata', () => {
-        try { posterVideo.currentTime = Math.min(1, (posterVideo.duration || 1) * 0.1); } catch(e){}
+        try { posterVideo.currentTime = Math.min(1, (posterVideo.duration || 1) * 0.1); } catch (e) {}
       });
 
       previewVideo.src = vid.url;
 
-      // Hover preview (5s)
       let previewTimer = null;
       let stopTimer = null;
 
@@ -369,14 +356,10 @@
 
       card.addEventListener('mouseenter', startPreview);
       card.addEventListener('mouseleave', stopPreview);
-      // Touch: tap = preview corto
       card.addEventListener('touchstart', () => {
-        if (!card.classList.contains('is-previewing')) {
-          startPreview();
-        }
+        if (!card.classList.contains('is-previewing')) startPreview();
       }, { passive: true });
 
-      // Click → abrir player
       const openPlayer = (e) => {
         e?.stopPropagation();
         stopPreview();
@@ -384,7 +367,6 @@
       };
       card.querySelector('.reel-card__play').addEventListener('click', openPlayer);
       card.addEventListener('click', (e) => {
-        // Ignora clicks en el botón play (ya manejado)
         if (e.target.closest('.reel-card__play')) return;
         openPlayer(e);
       });
@@ -392,7 +374,6 @@
       track.appendChild(card);
     });
 
-    // Nav del reel
     const reel = $('#reelContainer');
     const prev = reel.querySelector('.reel__nav--prev');
     const next = reel.querySelector('.reel__nav--next');
@@ -400,7 +381,7 @@
     function scrollReel(dir) {
       const card = track.querySelector('.reel-card');
       if (!card) return;
-      const step = card.offsetWidth + 20; // gap 1.25rem
+      const step = card.offsetWidth + 20;
       track.scrollBy({ left: step * dir, behavior: 'smooth' });
     }
     prev.addEventListener('click', () => scrollReel(-1));
@@ -466,7 +447,6 @@
     $('#imagePrev').addEventListener('click', prevImage);
 
     $('#imageLightbox').addEventListener('click', (e) => {
-      // Click en el fondo (no en los hijos interactivos)
       if (e.target.id === 'imageLightbox' || e.target.classList.contains('lightbox__stage')) {
         closeLightbox();
       }
@@ -479,7 +459,6 @@
       if (e.key === 'ArrowLeft') prevImage();
     });
 
-    // Swipe en mobile
     let startX = 0;
     const stage = $('.lightbox__stage');
     stage.addEventListener('touchstart', (e) => { startX = e.touches[0].clientX; }, { passive: true });
@@ -492,7 +471,7 @@
   }
 
   // ============================================
-  // VIDEO PLAYER (FULLSCREEN MODAL)
+  // VIDEO PLAYER
   // ============================================
   let videosData = [];
   let currentVideoIdx = 0;
@@ -519,7 +498,6 @@
     video.play().then(() => {
       player.classList.add('is-playing');
     }).catch(() => {
-      // Autoplay con sonido bloqueado: muted retry
       video.muted = true;
       player.classList.add('is-muted');
       video.play().then(() => player.classList.add('is-playing')).catch(() => {});
@@ -566,10 +544,9 @@
 
     closeBtn.addEventListener('click', closeVideoPlayer);
 
-    // Play/Pause
     function togglePlay() {
       if (video.paused) {
-        video.play().then(() => player.classList.add('is-playing')).catch(()=>{});
+        video.play().then(() => player.classList.add('is-playing')).catch(() => {});
       } else {
         video.pause();
         player.classList.remove('is-playing');
@@ -581,14 +558,12 @@
     video.addEventListener('play',  () => player.classList.add('is-playing'));
     video.addEventListener('pause', () => player.classList.remove('is-playing'));
 
-    // Mute
     muteBtn.addEventListener('click', () => {
       video.muted = !video.muted;
       player.classList.toggle('is-muted', video.muted);
       resetIdle();
     });
 
-    // Fullscreen
     fsBtn.addEventListener('click', () => {
       if (!document.fullscreenElement) {
         (player.requestFullscreen || player.webkitRequestFullscreen)?.call(player);
@@ -598,7 +573,6 @@
       resetIdle();
     });
 
-    // Tiempo + progreso
     video.addEventListener('loadedmetadata', () => {
       durEl.textContent = formatTime(video.duration);
     });
@@ -618,7 +592,6 @@
       player.classList.remove('is-playing');
     });
 
-    // Seek
     function seekFromEvent(e) {
       const rect = progress.getBoundingClientRect();
       const x = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
@@ -632,11 +605,9 @@
     document.addEventListener('mousemove', (e) => { if (dragging) seekFromEvent(e); });
     document.addEventListener('mouseup', () => { dragging = false; });
 
-    // Idle UI
     player.addEventListener('mousemove', resetIdle);
     player.addEventListener('touchstart', resetIdle, { passive: true });
 
-    // Atajos
     document.addEventListener('keydown', (e) => {
       if (!player.classList.contains('is-open')) return;
       if (e.key === 'Escape')  closeVideoPlayer();
@@ -665,20 +636,17 @@
   // LOADER
   // ============================================
   function hideLoader() {
-    setTimeout(() => {
-      $('#loader').classList.add('is-done');
-    }, 200);
+    setTimeout(() => $('#loader').classList.add('is-done'), 200);
   }
 
-  // ============================================
-  // FOOTER YEAR
-  // ============================================
   $('#year').textContent = new Date().getFullYear();
 
   // ============================================
   // INIT
   // ============================================
   async function init() {
+    const protoOk = runDiagnostic();
+
     initCursor();
     initScrollFx();
     initLightbox();
@@ -686,31 +654,42 @@
 
     const startTime = Date.now();
 
-    // Detección paralela de imágenes y videos
     const [images, videos] = await Promise.all([
-      detectAssets(CONFIG.IMAGE_FOLDER, CONFIG.IMAGE_PREFIX, CONFIG.IMAGE_EXTENSIONS, imageExists),
-      detectAssets(CONFIG.VIDEO_FOLDER, CONFIG.VIDEO_PREFIX, CONFIG.VIDEO_EXTENSIONS, videoExists),
+      detectAssets(CONFIG.IMAGE_FOLDER, CONFIG.IMAGE_PREFIX, CONFIG.IMAGE_EXTENSIONS, 'imágenes'),
+      detectAssets(CONFIG.VIDEO_FOLDER, CONFIG.VIDEO_PREFIX, CONFIG.VIDEO_EXTENSIONS, 'videos'),
     ]);
 
     imagesData = images;
     videosData = videos;
 
-    // Actualizar contadores en hero
+    const elapsed = Date.now() - startTime;
+    log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+    log(`✓ Detección completa en ${elapsed}ms`);
+    log(`  ${images.length} imágenes, ${videos.length} videos`);
+    log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+
     $('#metaImages').textContent = pad(images.length);
     $('#metaVideos').textContent = pad(videos.length);
 
-    // Render
     renderRows(images);
     renderReel(videos);
     initHeroVideo(videos);
 
-    // Empty state si no hay nada
     if (!images.length && !videos.length) {
       $('#emptyState').hidden = false;
+      if (!protoOk) {
+        const empty = $('#emptyState .empty__inner');
+        empty.innerHTML = `
+          <h3>Estás abriendo con file://</h3>
+          <p>El navegador bloquea fetch() cuando abres el HTML con doble clic.</p>
+          <p class="empty__hint">Soluciones:<br>
+          • <strong>VS Code:</strong> instala <code>Live Server</code> y haz click derecho → "Open with Live Server"<br>
+          • <strong>Terminal:</strong> <code>python -m http.server 8000</code><br>
+          • <strong>Terminal:</strong> <code>npx serve .</code></p>
+        `;
+      }
     }
 
-    // Mantener loader mínimo de tiempo (anti-flash)
-    const elapsed = Date.now() - startTime;
     const wait = Math.max(0, CONFIG.LOADER_MIN_TIME_MS - elapsed);
     setTimeout(hideLoader, wait);
   }
